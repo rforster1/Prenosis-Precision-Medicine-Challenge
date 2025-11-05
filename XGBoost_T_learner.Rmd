@@ -1,0 +1,399 @@
+---
+title: "XGBoost T learner"
+author: "Ryan Forster, PhD"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+This report estimates individualized treatment effects (ITE) for the Prenosis Precision Medicine Challenge dataset and turns them into a who-to-treat policy. We implement a T-learner with XGBoost (two outcome models: treated vs. untreated), compute each patient’s counterfactual risk with and without treatment, rank patients by predicted benefit, and then pick a data-driven cutoff via a policy risk curve. Finally, we produce a recommendation list.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Packages.
+
+We use:
+
+xgboost for gradient-boosted trees (fast, non-linear, handles interactions),
+
+tidyverse for clean data wrangling,
+
+Matrix for efficient sparse/ dense matrix handling with XGBoost,
+
+pROC for discrimination metrics.
+
+set.seed(42) ensures results are reproducible.
+
+```{r}
+pkgs <- c("xgboost","tidyverse","Matrix","pROC")
+to_install <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if(length(to_install)) install.packages(to_install, repos = "https://cloud.r-project.org")
+lapply(pkgs, library, character.only = TRUE)
+
+set.seed(42)
+
+```
+
+# Data loading & preprocessing.
+
+We load the public CSV directly from GitHub. We restrict to D1 == 1 to analyze a coherent diagnostic stratum (avoids mixing heterogeneous clinical pathways). We keep:
+
+patient_id (to report recommendations),
+
+W (treatment indicator: 1 = treated),
+
+Y1 (binary adverse outcome: 1 = bad),
+
+X* features (biomarkers/covariates).
+We drop rows with missing values to keep the tutorial simple (in production, consider imputation). 
+
+Finally, we build:
+
+Xmat → covariate matrix,
+
+Wvec → treatment,
+
+Yvec → outcome.
+
+
+Rationale. T-learners assume overlap/positivity and no unmeasured confounding given X. Staying within a single diagnostic stratum helps those assumptions.
+
+```{r }
+url <- "https://raw.githubusercontent.com/Prenosis/Precision-Medicine-Challenge/main/data.csv"
+df <- read.csv(url)
+
+dat <- df %>%
+dplyr::filter(D1 == 1) %>%
+dplyr::select(patient_id, W, Y1, dplyr::starts_with("X")) %>%
+tidyr::drop_na()
+
+Xmat <- as.matrix(dat %>% dplyr::select(dplyr::starts_with("X")))
+Wvec <- as.numeric(dat$W) # 0/1 treatment
+Yvec <- as.numeric(dat$Y1) # 0/1 bad outcome
+dim(Xmat)
+
+```
+
+# Modeling choice: 
+
+T-learner with XGBoost (two outcome models).
+We split the data by treatment arm and fit two independent probabilistic models:
+
+\[
+f_1(x) \approx \Pr(Y = 1 \mid X = x, W = 1)
+\quad\text{(estimated using the treated subset)}
+\]
+
+\[
+f_0(x) \approx \Pr(Y = 1 \mid X = x, W = 0)
+\quad\text{(estimated using the control subset)}
+\]
+
+Why XGBoost?
+
+Strong performance with tabular, possibly non-linear signals.
+
+Probability outputs for risk comparison.
+
+Early stopping guards against overfitting.
+
+
+# Hyperparameters (rationale).
+
+objective = "binary:logistic" to output probabilities.
+
+eval_metric = "logloss" aligns with probability calibration.
+
+eta = 0.05 (conservative learning rate), max_depth = 5 (moderate tree depth),
+subsample = 0.8, colsample_bytree = 0.8 (stochasticity for generalization),
+min_child_weight = 3 (limits small, noisy splits).
+We enable early_stopping_rounds = 50 with a training watchlist for simplicity.
+
+```{r}
+X_t <- Xmat[Wvec == 1, , drop = FALSE]; y_t <- Yvec[Wvec == 1]
+X_c <- Xmat[Wvec == 0, , drop = FALSE]; y_c <- Yvec[Wvec == 0]
+
+dtrain_t <- xgb.DMatrix(data = X_t, label = y_t)
+dtrain_c <- xgb.DMatrix(data = X_c, label = y_c)
+
+params <- list(
+  booster = "gbtree",
+  objective = "binary:logistic",
+  eval_metric = "logloss",
+  eta = 0.05,
+  max_depth = 5,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  min_child_weight = 3
+)
+
+xgb_t <- xgb.train(params, dtrain_t, nrounds = 2000,
+early_stopping_rounds = 50,
+watchlist = list(train = dtrain_t), verbose = 0)
+
+
+xgb_c <- xgb.train(params, dtrain_c, nrounds = 2000,
+early_stopping_rounds = 50,
+watchlist = list(train = dtrain_c), verbose = 0)
+
+
+```
+
+
+We estimate two separate outcome models using a T-learner structure:
+
+- \( f_{1}(x) \approx \Pr(Y = 1 \mid X = x, W = 1) \) using only treated individuals,
+- \( f_{0}(x) \approx \Pr(Y = 1 \mid X = x, W = 0) \) using only control individuals.
+
+To evaluate predictive performance, we apply **stratified \(K\)-fold cross-validation** (default \(K = 5\)) *within each treatment arm*. This maintains outcome imbalance structure and reduces variance compared to LOOCV for our sample size (\(n \approx 6{,}020\), \(p = 80\)).
+
+For each arm, we:
+1. Construct \(K\) stratified folds,
+2. Train the model on \(K - 1\) folds,
+3. Predict on the held-out fold,
+4. Aggregate predictions across folds to obtain **out-of-fold** probability estimates.
+
+We quantify performance using:
+- **AUC** (discrimination)
+- **Brier score** \( \text{Brier} = \frac{1}{n} \sum_{i=1}^{n} (\hat{p}_i - y_i)^2 \) (calibration/overall fit)
+
+After cross-validation, we **refit** each model on the full treated and control subsets using the CV-selected number of boosting rounds. This yields final probability estimators used to compute the **individual treatment effect**:
+\[
+\text{ITE}(x) = f_{0}(x) - f_{1}(x).
+\]
+
+
+```{r}
+
+K <- 5
+
+make_stratified_folds <- function(y, K = 5) {
+  y <- as.integer(y)
+  pos <- which(y == 1L)
+  neg <- which(y == 0L)
+  pos <- sample(pos); neg <- sample(neg)
+  split_idx <- function(idx) split(idx, rep(1:K, length.out = length(idx)))
+  pos_s <- split_idx(pos)
+  neg_s <- split_idx(neg)
+  lapply(seq_len(K), function(k) sort(c(pos_s[[k]], neg_s[[k]])))
+}
+
+# Treated arm CV
+d_t <- xgb.DMatrix(X_t, label = y_t)
+folds_t <- make_stratified_folds(y_t, K)
+
+params <- list(
+  booster = "gbtree",
+  objective = "binary:logistic",   # probabilities in [0,1]
+  eval_metric = "logloss",
+  eta = 0.05,
+  max_depth = 5,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  min_child_weight = 3
+)
+
+
+cv_t <- xgb.cv(
+  params = params,
+  data = d_t,
+  nrounds = 2000,
+  folds = folds_t,              # stratified K-folds
+  early_stopping_rounds = 50,
+  prediction = TRUE,            # out-of-fold preds
+  verbose = 0
+)
+
+p1_oof <- cv_t$pred
+auc_treated_cv <- pROC::auc(y_t, p1_oof)
+brier <- function(y, p) mean((p - y)^2)
+brier_treated_cv <- brier(y_t, p1_oof)
+
+cat("K-fold CV (treated f1)  AUC:", round(as.numeric(auc_treated_cv), 3),
+    " | Brier:", round(brier_treated_cv, 3), "\n")
+
+# Control arm CV
+d_c <- xgb.DMatrix(X_c, label = y_c)
+folds_c <- make_stratified_folds(y_c, K)
+
+cv_c <- xgb.cv(
+  params = params,
+  data = d_c,
+  nrounds = 2000,
+  folds = folds_c,
+  early_stopping_rounds = 50,
+  prediction = TRUE,
+  verbose = 0
+)
+
+p0_oof <- cv_c$pred
+auc_control_cv <- pROC::auc(y_c, p0_oof)
+brier_control_cv <- brier(y_c, p0_oof)
+
+cat("K-fold CV (control f0)  AUC:", round(as.numeric(auc_control_cv), 3),
+    " | Brier:", round(brier_control_cv, 3), "\n")
+
+# ---- Refit final models on full data using CV-selected nrounds ----
+best_t <- if (!is.null(cv_t$best_iteration)) cv_t$best_iteration else 2000
+best_c <- if (!is.null(cv_c$best_iteration)) cv_c$best_iteration else 2000
+
+
+xgb_t <- xgb.train(params, d_t, nrounds = best_t, verbose = 0)
+
+xgb_c <- xgb.train(params, d_c, nrounds = best_c, verbose = 0)
+
+
+```
+
+
+# Predict counterfactual risks & compute ITE.
+For every patient, we predict:
+
+p1 = f1(X) → risk if treated,
+
+p0 = f0(X) → risk if untreated.
+
+We define benefit for a bad outcome as risk reduction:
+
+\[
+\text{ITE}(x) = \Pr(Y=1 \mid X=x, W=0) \;-\; \Pr(Y=1 \mid X=x, W=1)
+\]
+
+
+```{r}
+dALL <- xgb.DMatrix(Xmat)
+
+p1 <- predict(xgb_t, dALL) # P(Y=1 | W=1, X)
+p0 <- predict(xgb_c, dALL) # P(Y=1 | W=0, X)
+
+ite <- p0 - p1
+
+ranked <- dat %>%
+dplyr::transmute(
+patient_id,
+risk_if_treated = p1,
+risk_if_not_treated = p0,
+treatment_benefit = ite
+) %>%
+dplyr::arrange(dplyr::desc(treatment_benefit))
+
+head(ranked, 20)
+
+```
+
+# Turn ITEs into a treatment policy by selecting a cutoff.
+
+We sort patients by their individual treatment effects \( \text{ITE}(x) \) and consider treating the top \( k \) patients (for \( k = 1, \ldots, n \)). For a given \( k \), the expected population risk under this policy is obtained by using \( p_1(x) \) for the top-\( k \) (treated) patients and \( p_0(x) \) for the remaining \( n - k \) (untreated) patients.
+
+Plotting the expected risk as a function of the treated proportion \( k/n \) yields the *Policy Risk Curve*. We include two baseline reference lines:
+- Treat none: \( \mathbb{E}[p_0(x)] \)
+- Treat all: \( \mathbb{E}[p_1(x)] \)
+
+The optimal policy corresponds to the point on the curve with the minimum expected risk, i.e., the treatment fraction that minimizes the expected adverse event rate in the population.
+
+
+```{r }
+benef <- ranked$treatment_benefit
+n <- length(benef)
+prop_treated <- seq_len(n) / n
+
+
+expected_risk <- sapply(seq_len(n), function(k) {
+  treat_idx     <- 1:k         # not 1
+  no_treat_idx  <- (k+1):n     # not (k+1)
+  mean(c(ranked$risk_if_treated[treat_idx],
+         ranked$risk_if_not_treated[no_treat_idx]))
+})
+
+
+risk_none <- mean(p0) # treat none
+risk_all <- mean(p1) # treat all
+
+plot(prop_treated, expected_risk, type="l",
+xlab="Proportion Treated", ylab="Expected Risk",
+main="Policy Risk Curve")
+abline(h = risk_none, col="red", lwd=2, lty=2)
+abline(h = risk_all, col="blue", lwd=2, lty=2)
+grid()
+legend("center",
+legend=c("Treat None Baseline","Treat All Baseline"),
+col=c("red","blue"), lty=2, lwd=2, bty="n")
+
+```
+
+# Select the optimal fraction & threshold; quantify improvement.
+
+We locate the index best_k of the policy-risk minimum, read off:
+
+best_fraction = optimal fraction to treat,
+
+best_threshold = the corresponding ITE cutoff.
+
+We then compare expected risk under the policy vs. treat none to report:
+
+absolute improvement (risk reduction),
+
+relative improvement (percent reduction).
+
+This translates model predictions into an actionable, population-level policy.
+
+```{r}
+best_k <- which.min(expected_risk)
+best_fraction <- prop_treated[best_k]
+best_threshold <- ranked$treatment_benefit[best_k]
+
+cat("Optimal fraction treated:", round(best_fraction, 3), "\n")
+cat("Benefit threshold (ITE):", round(best_threshold, 6), "\n")
+
+risk_policy <- expected_risk[best_k]
+improvement_abs <- risk_none - risk_policy
+improvement_rel <- 100 * improvement_abs / risk_none
+
+cat("Expected risk (treat-none):", round(risk_none, 4), "\n")
+cat("Expected risk (policy): ", round(risk_policy, 4), "\n")
+cat("Improvement: abs =", round(improvement_abs, 4),
+" | rel =", round(improvement_rel, 2), "%\n")
+
+```
+
+# Produce patient-level recommendations.
+
+Two equivalent ways to operationalize the decision rule:
+
+Threshold rule: treat everyone with ITE ≥ best_threshold.
+(Stable; may include ties at the cutoff.)
+
+Exact top-k: treat exactly the first best_k patients in the ranking.
+(Hard cap; useful in constrained settings.)
+
+We report how many patients would be treated under each convention and display the first rows of the recommendation table. This table can be exported for clinical review.
+
+```{r}
+
+ranked$recommend_treatment_threshold <- ranked$treatment_benefit >= best_threshold
+
+
+ranked$recommend_treatment_topk <- FALSE
+if (best_k > 0) ranked$recommend_treatment_topk[1:best_k] <- TRUE  
+
+n_total <- nrow(ranked)
+n_treat_thresh <- sum(ranked$recommend_treatment_threshold)
+n_treat_topk <- sum(ranked$recommend_treatment_topk)
+
+cat("Treat (threshold rule):", n_treat_thresh, "of", n_total,
+sprintf("(%.1f%%)\n", 100 * n_treat_thresh / n_total))
+cat("Treat (exact top-k): ", n_treat_topk, "of", n_total,
+sprintf("(%.1f%%)\n", 100 * n_treat_topk / n_total))
+
+head(ranked, 15)
+```
+
+# Export recommendations.
+
+We save the table (patient ID, two risks, ITE, and both recommendation flags) so clinical stakeholders can audit and simulate outcomes under different constraints (e.g., drug budget, toxicity concerns).
+
+```{r}
+write.csv(ranked, "patient_recommendations.csv", row.names = FALSE)
+```
